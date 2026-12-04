@@ -1,0 +1,320 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function isOwner() {
+      return isVerifiedUser()
+        && request.auth.token.email.lower() == 'nomigosone@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function emailToDocId(email) {
+      return email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserAccount(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'role',
+          'status',
+          'activatedWithCode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'role',
+          'status',
+          'activatedWithCode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.photoURL is string && data.photoURL.size() <= 500
+        && (data.role == 'owner' || data.role == 'member')
+        && (data.status == 'active' || data.status == 'revoked')
+        && data.activatedWithCode is string
+        && data.activatedWithCode.size() >= 1
+        && data.activatedWithCode.size() <= 64
+        && data.activatedWithCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSerialCode(data) {
+      return data.keys().hasAll([
+          'code',
+          'label',
+          'allowedEmail',
+          'status',
+          'createdByUid',
+          'usedByUid',
+          'usedByEmail',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code',
+          'label',
+          'allowedEmail',
+          'status',
+          'createdByUid',
+          'usedByUid',
+          'usedByEmail',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.code is string
+        && data.code.size() >= 8
+        && data.code.size() <= 64
+        && data.code.matches('^[A-Z0-9\\-]+$')
+        && data.label is string && data.label.size() <= 120
+        && data.allowedEmail is string && data.allowedEmail.size() <= 120
+        && (data.status == 'available' || data.status == 'used' || data.status == 'revoked')
+        && isValidId(data.createdByUid)
+        && data.usedByUid is string && data.usedByUid.size() <= 128
+        && data.usedByEmail is string && data.usedByEmail.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAllowedEmail(data) {
+      return data.keys().hasAll([
+          'emailKey',
+          'email',
+          'note',
+          'status',
+          'addedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'emailKey',
+          'email',
+          'note',
+          'status',
+          'addedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.emailKey)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+        && data.note is string && data.note.size() <= 120
+        && (data.status == 'active' || data.status == 'revoked')
+        && isValidId(data.addedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /users/{uid} ---
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isVerifiedUser() && (request.auth.uid == uid || isOwner());
+      allow list: if isOwner();
+
+      allow create: if isValidId(uid)
+        && isVerifiedUser()
+        && isValidUserAccount(incoming())
+        && incoming().uid == uid
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email.lower()
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Owner Master Bootstrap
+          (
+            isOwner()
+            && incoming().role == 'owner'
+            && incoming().activatedWithCode == 'OWNER_MASTER'
+          )
+          ||
+          // Action 2: Pre-Approved Google Email Allowlist
+          (
+            incoming().role == 'member'
+            && incoming().activatedWithCode == 'PRE_APPROVED'
+            && exists(/databases/$(database)/documents/allowedEmails/$(emailToDocId(request.auth.token.email)))
+            && get(/databases/$(database)/documents/allowedEmails/$(emailToDocId(request.auth.token.email))).data.status == 'active'
+          )
+          ||
+          // Action 3: Atomic 1x Serial Code Activation
+          (
+            incoming().role == 'member'
+            && isValidId(incoming().activatedWithCode)
+            && exists(/databases/$(database)/documents/serialCodes/$(incoming().activatedWithCode))
+            && get(/databases/$(database)/documents/serialCodes/$(incoming().activatedWithCode)).data.status == 'available'
+            && (
+              get(/databases/$(database)/documents/serialCodes/$(incoming().activatedWithCode)).data.allowedEmail == ''
+              || get(/databases/$(database)/documents/serialCodes/$(incoming().activatedWithCode)).data.allowedEmail == request.auth.token.email.lower()
+            )
+            && getAfter(/databases/$(database)/documents/serialCodes/$(incoming().activatedWithCode)).data.status == 'used'
+            && getAfter(/databases/$(database)/documents/serialCodes/$(incoming().activatedWithCode)).data.usedByUid == request.auth.uid
+          )
+        );
+
+      allow update: if isValidId(uid)
+        && isVerifiedUser()
+        && isValidUserAccount(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().activatedWithCode == existing().activatedWithCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Owner updates member status (active/revoked)
+          (
+            isOwner()
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          ||
+          // Tier 2: Active user updates own profile displayName / photoURL only
+          (
+            request.auth.uid == uid
+            && existing().status == 'active'
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(uid) && isOwner() && uid != request.auth.uid;
+    }
+
+    // --- Collection: /serialCodes/{codeId} ---
+    match /serialCodes/{codeId} {
+      allow get: if isValidId(codeId)
+        && isVerifiedUser()
+        && (
+          isOwner()
+          || (
+            resource != null
+            && (
+              existing().usedByUid == request.auth.uid
+              || (
+                existing().status == 'available'
+                && (
+                  existing().allowedEmail == ''
+                  || existing().allowedEmail == request.auth.token.email.lower()
+                )
+              )
+            )
+          )
+        );
+
+      allow list: if isOwner();
+
+      allow create: if isValidId(codeId)
+        && isOwner()
+        && isValidSerialCode(incoming())
+        && incoming().code == codeId
+        && incoming().status == 'available'
+        && incoming().createdByUid == request.auth.uid
+        && incoming().usedByUid == ''
+        && incoming().usedByEmail == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(codeId)
+        && isVerifiedUser()
+        && isValidSerialCode(incoming())
+        && incoming().code == existing().code
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Owner revokes, re-enables, or updates label/email lock
+          (
+            isOwner()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'label', 'allowedEmail', 'updatedAt'])
+          )
+          ||
+          // Tier 2: Verified user redeems an AVAILABLE serial code ONCE atomically with creating /users/{uid}
+          (
+            existing().status == 'available'
+            && (
+              existing().allowedEmail == ''
+              || existing().allowedEmail == request.auth.token.email.lower()
+            )
+            && incoming().status == 'used'
+            && incoming().usedByUid == request.auth.uid
+            && incoming().usedByEmail == request.auth.token.email.lower()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'usedByUid', 'usedByEmail', 'updatedAt'])
+            && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.activatedWithCode == codeId
+          )
+        );
+
+      allow delete: if isValidId(codeId) && isOwner();
+    }
+
+    // --- Collection: /allowedEmails/{emailKey} ---
+    match /allowedEmails/{emailKey} {
+      allow get: if isValidId(emailKey)
+        && isVerifiedUser()
+        && (
+          isOwner()
+          || emailKey == emailToDocId(request.auth.token.email)
+        );
+
+      allow list: if isOwner();
+
+      allow create: if isValidId(emailKey)
+        && isOwner()
+        && isValidAllowedEmail(incoming())
+        && incoming().emailKey == emailKey
+        && incoming().addedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(emailKey)
+        && isOwner()
+        && isValidAllowedEmail(incoming())
+        && incoming().emailKey == existing().emailKey
+        && incoming().email == existing().email
+        && incoming().addedByUid == existing().addedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'note', 'updatedAt']);
+
+      allow delete: if isValidId(emailKey) && isOwner();
+    }
+  }
+}

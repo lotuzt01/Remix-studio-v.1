@@ -1,0 +1,6 @@
+{
+  "name": "REMIX AI STUDIO v1.0",
+  "description": "Studio produksi video AI pribadi dari ide cerita, naskah, storyboard, image prompt, video prompt, hingga publikasi dalam satu alur kerja.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

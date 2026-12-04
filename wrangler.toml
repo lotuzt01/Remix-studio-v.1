@@ -1,0 +1,10 @@
+name = "remix-ai-studio"
+compatibility_date = "2025-05-01"
+pages_build_output_dir = "dist"
+
+# Environment variables (configure actual values in Cloudflare Pages Dashboard -> Settings -> Environment Variables):
+# - GEMINI_API_KEY
+# - GEMINI_API_KEYS
+# - CLOUDFLARE_ACCOUNT_ID
+# - CLOUDFLARE_API_TOKEN
+# - CLOUDFLARE_ACCOUNTS_JSON
